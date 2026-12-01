@@ -75,13 +75,14 @@ type Audit struct {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	cfg    Config
-	clock  Clock
-	pools  *pools.Manager
-	leases *leases.Store
-	log    *journal.Log
-	audit  io.Writer
+	mu       sync.Mutex
+	cfg      Config
+	clock    Clock
+	pools    *pools.Manager
+	leases   *leases.Store
+	receipts *renew.ReceiptBook
+	log      *journal.Log
+	audit    io.Writer
 }
 
 func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResult, error) {
@@ -99,15 +100,30 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if err != nil {
 		return nil, scan, err
 	}
-	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit}
+	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), receipts: renew.NewReceiptBook(), log: log, audit: audit}
 	for _, event := range scan.Events {
-		if event.Kind == journal.LeaseApplied && event.Lease != nil {
+		switch event.Kind {
+		case journal.LeaseApplied:
+			if event.Lease == nil {
+				continue
+			}
 			if err := s.leases.Apply(*event.Lease); err != nil {
 				log.Close()
 				return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
 			}
+		case journal.RenewalReceipt:
+			if event.Receipt == nil {
+				continue
+			}
+			if err := s.receipts.Record(*event.Receipt); err != nil {
+				log.Close()
+				return nil, scan, fmt.Errorf("server: replay receipt event %d: %w", event.Sequence, err)
+			}
 		}
 	}
+	// Receipts outlive the process but never outlive the window they
+	// acknowledge; drop anything that elapsed while the server was down.
+	s.receipts.PruneExpired(clock.Now())
 	for _, l := range s.leases.Occupying(clock.Now()) {
 		if err := pm.Claim(l.PoolID, l.Resource, l.ID); err != nil {
 			log.Close()
@@ -120,6 +136,7 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 func (s *Service) Close() error                             { return s.log.Close() }
 func (s *Service) Store() *leases.Store                     { return s.leases }
 func (s *Service) Pools() *pools.Manager                    { return s.pools }
+func (s *Service) Receipts() *renew.ReceiptBook             { return s.receipts }
 func (s *Service) SetJournalFault(point journal.FaultPoint) { s.log.SetFault(point) }
 
 func (s *Service) writeAudit(a Audit) {
@@ -130,6 +147,10 @@ func (s *Service) writeAudit(a Audit) {
 
 func (s *Service) appendLease(l leases.Lease) error {
 	return s.log.Append(journal.Event{Kind: journal.LeaseApplied, At: s.clock.Now(), Lease: &l})
+}
+
+func (s *Service) appendReceipt(r renew.RenewalReceipt) error {
+	return s.log.Append(journal.Event{Kind: journal.RenewalReceipt, At: s.clock.Now(), Receipt: &r})
 }
 
 func relaySource(addr net.Addr) netip.Addr {
@@ -255,6 +276,23 @@ func (s *Service) renew(m wire.Message, identity string, intent renew.Intent, no
 	if m.Requested != "" && m.Requested != current.Resource {
 		return s.nak(m, errors.New("renewal resource differs from active lease")), nil
 	}
+	fingerprint := m.RenewalFingerprint()
+	if prior, found := s.receipts.Lookup(identity, m.TransactionID); found {
+		// A reused transaction id is only legal for an exact retransmission.
+		// Any content change is a conflicting request and must be refused
+		// instead of extending the deadline a second time.
+		if prior.Fingerprint != fingerprint || prior.Intent != intent {
+			return s.nak(m, errors.New("transaction id was already used with a different request")), nil
+		}
+		if !prior.Live(now) {
+			s.receipts.PruneExpired(now)
+		} else if bound, has := s.leases.ByIdentity(identity); has && bound.State == leases.Active && bound.PoolID == prior.PoolID && bound.Resource == prior.Resource {
+			r := wire.Reply(m, wire.Ack)
+			s.fillReceiptReply(&r, prior)
+			s.writeAudit(Audit{Type: m.Type.String(), Transaction: m.TransactionID, Outcome: "idempotent-replay", LeaseID: prior.LeaseID, Resource: prior.Resource, Detail: "replayed first ack"})
+			return r, nil
+		}
+	}
 	decision := renew.Decide(current, intent, s.cfg.ServerID, m.ServerID, len(m.Relay) > 0, now)
 	if !decision.Allowed {
 		return s.nak(m, errors.New(decision.Reason)), nil
@@ -271,10 +309,32 @@ func (s *Service) renew(m wire.Message, identity string, intent renew.Intent, no
 	if err := s.appendLease(next); err != nil {
 		return s.nak(m, fmt.Errorf("durable renewal failed: %w", err)), nil
 	}
+	receipt := renew.RenewalReceipt{
+		Identity:      identity,
+		TransactionID: m.TransactionID,
+		Intent:        intent,
+		Fingerprint:   fingerprint,
+		LeaseID:       next.ID,
+		Generation:    next.Generation,
+		PoolID:        next.PoolID,
+		Resource:      next.Resource,
+		ServerID:      s.cfg.ServerID,
+		AcquiredAt:    next.AcquiredAt,
+		T1At:          next.T1At,
+		T2At:          next.T2At,
+		ExpiresAt:     next.ExpiresAt,
+		CreatedAt:     now,
+	}
+	if err := s.appendReceipt(receipt); err != nil {
+		return s.nak(m, fmt.Errorf("durable renewal receipt failed: %w", err)), nil
+	}
 	if err := s.pools.Transfer(next.PoolID, next.Resource, current.ID, next.ID); err != nil {
 		return wire.Message{}, err
 	}
 	if err := s.leases.Apply(next); err != nil {
+		return wire.Message{}, err
+	}
+	if err := s.receipts.Record(receipt); err != nil {
 		return wire.Message{}, err
 	}
 	r := wire.Reply(m, wire.Ack)
@@ -304,6 +364,9 @@ func (s *Service) terminal(m wire.Message, identity string, state leases.State, 
 	if err := s.leases.Apply(next); err != nil {
 		return wire.Message{}, err
 	}
+	// Terminal transitions invalidate every outstanding renewal receipt for
+	// the identity so a late retransmission cannot resurrect the lease.
+	s.receipts.DropIdentity(identity)
 	r := wire.Reply(m, wire.Ack)
 	r.ServerID = s.cfg.ServerID
 	r.Assigned = current.Resource
@@ -336,6 +399,28 @@ func (s *Service) fillReply(r *wire.Message, l leases.Lease, now time.Time) {
 	}
 }
 
+// fillReceiptReply rebuilds the first ACK granted for a retransmitted renewal.
+// The stored T1/T2/expiry are absolute, so the replayed datagram reports the
+// remaining portion of the original window rather than a fresh extension.
+func (s *Service) fillReceiptReply(r *wire.Message, rcpt renew.RenewalReceipt) {
+	r.ServerID = rcpt.ServerID
+	if r.ServerID == "" {
+		r.ServerID = s.cfg.ServerID
+	}
+	r.Assigned = rcpt.Resource
+	r.PoolID = rcpt.PoolID
+	now := s.clock.Now()
+	if rcpt.ExpiresAt.After(now) {
+		r.LeaseSeconds = uint32(rcpt.ExpiresAt.Sub(now) / time.Second)
+	}
+	if rcpt.T1At.After(now) {
+		r.T1Seconds = uint32(rcpt.T1At.Sub(now) / time.Second)
+	}
+	if rcpt.T2At.After(now) {
+		r.T2Seconds = uint32(rcpt.T2At.Sub(now) / time.Second)
+	}
+}
+
 func (s *Service) Sweep() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -355,9 +440,13 @@ func (s *Service) Sweep() error {
 			if err := s.leases.Apply(next); err != nil {
 				return err
 			}
+			s.receipts.DropIdentity(current.Identity)
 			s.writeAudit(Audit{Type: "SWEEP", Outcome: "expired", LeaseID: next.ID, Resource: next.Resource})
 		}
 	}
+	// Receipts whose absolute window has elapsed can no longer be replayed;
+	// pruning keeps the book bounded across long-lived processes.
+	s.receipts.PruneExpired(now)
 	return nil
 }
 

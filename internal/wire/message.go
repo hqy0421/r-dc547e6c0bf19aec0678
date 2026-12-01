@@ -5,13 +5,16 @@ package wire
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -171,6 +174,37 @@ func CanonicalIdentity(clientID, bindingID string, family Family) (string, error
 
 func (m Message) Identity() (string, error) {
 	return CanonicalIdentity(m.ClientID, m.BindingID, m.Family)
+}
+
+// RenewalFingerprint is the deterministic content hash of a renew or rebind
+// request. The transaction id deliberately stays out of the hash: a gateway
+// that reuses a transaction id for a different request must be detectable.
+// Only fields the client uses to express a renewal are covered; reply-side
+// fields (assigned, pool, offer token, T1/T2) and diagnostic state never
+// appear on a request and are intentionally excluded.
+func (m Message) RenewalFingerprint() string {
+	var b strings.Builder
+	writeField := func(name, value string) {
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(strings.ReplaceAll(strings.ReplaceAll(value, "\\", "\\\\"), "\n", "\\n"))
+		b.WriteByte('\n')
+	}
+	writeField("type", m.Type.String())
+	writeField("family", strconv.Itoa(int(m.Family)))
+	writeField("client_id", m.ClientID)
+	writeField("binding_id", m.BindingID)
+	writeField("server_id", m.ServerID)
+	writeField("requested", m.Requested)
+	writeField("lease_seconds", strconv.FormatUint(uint64(m.LeaseSeconds), 10))
+	for i, hop := range m.Relay {
+		writeField("relay."+strconv.Itoa(i)+".link", hop.LinkAddress.String())
+		writeField("relay."+strconv.Itoa(i)+".peer", hop.PeerAddress.String())
+		writeField("relay."+strconv.Itoa(i)+".circuit", hop.CircuitID)
+		writeField("relay."+strconv.Itoa(i)+".remote", hop.RemoteID)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func (m Message) ValidateRequest() error {

@@ -70,6 +70,14 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 				continue
 			}
 			result.Applied++
+		case journal.RenewalReceipt:
+			if event.Receipt == nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d has no renewal receipt", event.Sequence))
+				continue
+			}
+			if err := event.Receipt.Validate(); err != nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d: %v", event.Sequence, err))
+			}
 		case journal.PoolSnapshot:
 			result.Ignored++
 		default:

@@ -19,6 +19,7 @@ import (
 
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/renew"
 )
 
 var frameMagic = [4]byte{'L', 'C', 'J', '2'}
@@ -26,18 +27,20 @@ var frameMagic = [4]byte{'L', 'C', 'J', '2'}
 type EventKind string
 
 const (
-	LeaseApplied EventKind = "lease-applied"
-	PoolSnapshot EventKind = "pool-snapshot"
-	Checkpoint   EventKind = "checkpoint"
+	LeaseApplied   EventKind = "lease-applied"
+	PoolSnapshot   EventKind = "pool-snapshot"
+	Checkpoint     EventKind = "checkpoint"
+	RenewalReceipt EventKind = "renewal-receipt"
 )
 
 type Event struct {
-	Sequence uint64          `json:"sequence"`
-	Kind     EventKind       `json:"kind"`
-	At       time.Time       `json:"at"`
-	Lease    *leases.Lease   `json:"lease,omitempty"`
-	Pools    *pools.Snapshot `json:"pools,omitempty"`
-	Note     string          `json:"note,omitempty"`
+	Sequence uint64                `json:"sequence"`
+	Kind     EventKind             `json:"kind"`
+	At       time.Time             `json:"at"`
+	Lease    *leases.Lease         `json:"lease,omitempty"`
+	Pools    *pools.Snapshot       `json:"pools,omitempty"`
+	Receipt  *renew.RenewalReceipt `json:"receipt,omitempty"`
+	Note     string                `json:"note,omitempty"`
 }
 
 func (e Event) Validate() error {
@@ -58,6 +61,13 @@ func (e Event) Validate() error {
 	case PoolSnapshot:
 		if e.Pools == nil {
 			return errors.New("journal: pool snapshot event has no snapshot")
+		}
+	case RenewalReceipt:
+		if e.Receipt == nil {
+			return errors.New("journal: renewal receipt event has no receipt")
+		}
+		if err := e.Receipt.Validate(); err != nil {
+			return err
 		}
 	case Checkpoint:
 	default:

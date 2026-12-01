@@ -9,6 +9,8 @@ LeaseCanvas is a loopback-safe DHCP-style lease laboratory written in Go. It all
 - Relay affinity, pool generation, T1, T2, and expiry are persisted with the lease.
 - A reply is emitted only after the corresponding journal frame has been synced.
 - A truncated final frame is removed on reopen; corruption before the tail stops recovery.
+- Renew and rebind are idempotent: a retransmitted `(identity, transaction id)` with identical request content replays the first ACK and its absolute window without writing a new lease generation. The same transaction id carrying different content is rejected.
+- Idempotency receipts are journaled like lease frames, survive restart, and are dropped when their window expires or the lease reaches a terminal state.
 
 The project is not a privileged DHCP daemon and never configures host interfaces. Its binary protocol is deliberately private (`LCV1`) and intended for closed loopback experiments.
 
@@ -50,8 +52,8 @@ The destination must not already exist, which prevents an accidental second migr
 - `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership.
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
-- `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
-- `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
+- `internal/renew`: T1/T2/rebind decisions, absolute-expiry selection, and durable idempotency receipts.
+- `internal/journal`: durable framed events (including renewal receipts), recovery, legacy reader and fault injection.
 - `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.
 
 `demo` exercises discover → request → renew → release using multiple UDP exchanges. `fault-demo` tears the final journal frame mid-payload, then reopens the service and reports the exact tail recovery boundary. Those commands are stable validation entry points, not hidden author probes.
